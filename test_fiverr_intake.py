@@ -51,6 +51,7 @@ class FakeBot:
     def __init__(self, fail_topic=False, send_exceptions=None):
         self.created_topics = []
         self.messages = []
+        self.edits = []
         self.next_message_id = 100
         self.fail_topic = fail_topic
         self.send_exceptions = list(send_exceptions or [])
@@ -70,6 +71,9 @@ class FakeBot:
         self.next_message_id += 1
         self.messages.append(kwargs)
         return SimpleNamespace(message_id=self.next_message_id)
+
+    async def edit_message_text(self, **kwargs):
+        self.edits.append(kwargs)
 
     async def get_chat_member(self, chat_id, user_id):
         status = main.ChatMemberStatus.ADMINISTRATOR if user_id == 42 else main.ChatMemberStatus.MEMBER
@@ -396,7 +400,16 @@ class FiverrIntakeTests(unittest.IsolatedAsyncioTestCase):
             await main.process_inbound_email(self.app, inbound, "Gmail")
             with main.get_db() as conn:
                 self.assertEqual(conn.execute("SELECT reason FROM inbound_quarantine ORDER BY id DESC LIMIT 1").fetchone()[0], reason)
-        self.assertEqual(self.app.bot.created_topics, [])
+        # Replayed waiting email or cleaner requirements notification cannot
+        # use the stale waiting deadline after the conflicts above.
+        await main.process_inbound_email(self.app, waiting, "Gmail")
+        plain = email("The requirements are in!",
+                      "buyer7 has sent the requirements and your order FO1234AB56789 is now in progress.")
+        await main.process_inbound_email(self.app, plain, "Gmail")
+        self.assertEqual(len(self.app.bot.created_topics), 1)
+        with main.get_db() as conn:
+            self.assertEqual([r[0] for r in conn.execute("SELECT deadline_utc FROM tasks")], [None])
+        self.assertEqual(self.app.job_queue.jobs(), [])
 
     async def test_webhook_missing_configuration_is_retryable(self):
         class Request:
@@ -586,19 +599,119 @@ class FiverrIntakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.app.bot.created_topics), 1)
         self.assertIn("FO3232A942587", self.app.bot.created_topics[0][1])
 
-    async def test_requirements_received_without_due_evidence_is_quarantined(self):
-        active = email(
+    async def test_requirements_first_webhook_then_waiting_enriches_exactly_once(self):
+        order_id = "FO5656565656"
+
+        class Request:
+            headers = {"X-Webhook-Token": "synthetic-token"}
+            query = {}
+
+            def __init__(self, subject, body, message_id):
+                self.payload = {"subject": subject, "body": body, "messageId": message_id}
+
+            async def json(self):
+                return self.payload
+
+        active = Request(
             "Requirements are in. Now it's time to share a timeline.",
-            "Standalone Buyer has sent the requirements and your order FO5656565656 is now in progress.",
-            html_body='<a href="https://fiverr.com/orders/FO5656565656?email_name=work_plan_order_requirements_received">Review and create timeline</a>',
-            message_id="active-no-due",
+            f"Standalone Buyer has sent the requirements and your order {order_id} is now in progress.",
+            "active-no-due",
         )
+        waiting = Request(
+            "Get aligned before your project even begins",
+            f"Your order {order_id} with Standalone Buyer due on Dec 7, 2035 is waiting for requirements.",
+            "waiting",
+        )
+        with patch.object(main, "GMAIL_WEBHOOK_TOKEN", "synthetic-token"):
+            self.assertEqual((await main.handle_gmail_webhook(active, self.app)).status, 200)
+            with main.get_db() as conn:
+                first = conn.execute("SELECT * FROM tasks").fetchone()
+                self.assertIsNone(first["deadline_utc"])
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM inbound_quarantine").fetchone()[0], 0)
+            self.assertEqual(self.app.job_queue.jobs(), [])
+            self.assertEqual(len(self.app.bot.messages), 2)
+            panel = self.app.bot.messages[0]
+            self.assertIn("Not set", panel["text"])
+            self.assertTrue(panel["reply_markup"].inline_keyboard)
+
+            for item in (active, waiting, waiting, active):
+                self.assertEqual((await main.handle_gmail_webhook(item, self.app)).status, 200)
+
+        self.assertEqual(len(self.app.bot.created_topics), 1)
+        self.assertEqual(len(self.app.bot.messages), 2)
+        self.assertEqual(len(self.app.job_queue.jobs()), 2)
+        self.assertEqual(len(self.app.bot.edits), 1)
+        self.assertNotIn("Not set", self.app.bot.edits[0]["text"])
+        self.assertTrue(self.app.bot.edits[0]["reply_markup"].inline_keyboard)
+        with main.get_db() as conn:
+            tasks = conn.execute("SELECT * FROM tasks").fetchall()
+            self.assertEqual(len(tasks), 1)
+            self.assertEqual(tasks[0]["id"], first["id"])
+            self.assertEqual(tasks[0]["message_thread_id"], first["message_thread_id"])
+            self.assertEqual(tasks[0]["deadline_utc"], "2035-12-06T08:00:00+00:00")
+
+    async def test_waiting_arrives_while_active_topic_is_being_created(self):
+        order_id = "FO5656565656"
+        active = email("The requirements are in!",
+                       f"buyer7 has sent the requirements and your order {order_id} is now in progress.")
+        waiting = email("Get aligned before your project even begins",
+                        f"Your order {order_id} with buyer7 due on Dec 7, 2035 is waiting for requirements.")
+        create = self.app.bot.create_forum_topic
+
+        async def overlap(*args, **kwargs):
+            await main.process_inbound_email(self.app, waiting, "Gmail")
+            return await create(*args, **kwargs)
+
+        with patch.object(self.app.bot, "create_forum_topic", side_effect=overlap):
+            await main.process_inbound_email(self.app, active, "Gmail")
+        self.assertEqual(len(self.app.bot.created_topics), 1)
+        self.assertEqual(len(self.app.bot.messages), 2)
+        with main.get_db() as conn:
+            self.assertEqual([r[0] for r in conn.execute("SELECT deadline_utc FROM tasks")],
+                             ["2035-12-06T08:00:00+00:00"])
+
+    async def test_unbound_undated_requirements_marker_does_not_create(self):
+        active = email("The requirements are in!", "Old quoted order FO1234567890.",
+                       html_body='<a href="https://fiverr.com/orders/FO5656565656?email_name=work_plan_order_requirements_received">View</a>')
         await main.process_inbound_email(self.app, active, "Gmail")
+        self.assertEqual(self.app.bot.created_topics, [])
         with main.get_db() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
-            row = conn.execute("SELECT * FROM inbound_quarantine").fetchone()
-        self.assertEqual(row["order_id"], "FO5656565656")
-        self.assertEqual(row["reason"], "missing_due_date")
+
+    async def test_owner_recovery_uses_only_legacy_failure_and_is_idempotent(self):
+        order_id = "FO5656565656"
+        waiting = email("Get aligned before your project even begins",
+                        f"Your order {order_id} with buyer7 due on Dec 7, 2035 is waiting for requirements.")
+        await main.process_inbound_email(self.app, waiting, "Gmail")
+        result = await main.recover_requirements_order(self.app, -100123, 42, order_id)
+        self.assertIn("No matching", result)
+        main.save_inbound_quarantine("Gmail", "active-no-due", order_id, "missing_due_date",
+                                    "Requirements are in. Now it's time to share a timeline.")
+        result = await main.recover_requirements_order(self.app, -100123, 42, order_id)
+        self.assertIn("No deadline was added", result)
+        result = await main.recover_requirements_order(self.app, -100123, 42, order_id)
+        self.assertIn("already has task", result)
+        self.assertEqual(len(self.app.bot.created_topics), 1)
+        self.assertEqual(len(self.app.bot.messages), 2)
+        self.assertEqual(self.app.job_queue.jobs(), [])
+        with main.get_db() as conn:
+            self.assertEqual([r[0] for r in conn.execute("SELECT deadline_utc FROM tasks")], [None])
+
+    async def test_recover_command_rejects_unconfigured_sender_or_chat(self):
+        for chat_id, user_id in ((-100123, 43), (-100234, 42)):
+            msg = FakeTelegramMessage(chat_id, text="/task recoverorder FO5656565656")
+            update = SimpleNamespace(message=msg, effective_chat=SimpleNamespace(id=chat_id),
+                                     effective_user=SimpleNamespace(id=user_id))
+            await main.cmd_task(update, SimpleNamespace(application=self.app))
+            self.assertIn("Only the configured owner", msg.replies[0][0])
+        self.assertEqual(self.app.bot.created_topics, [])
+
+    async def test_owner_recovery_refuses_existing_topic_record(self):
+        order_id = "FO5656565656"
+        main.save_topic(-100123, f"Buyer - {order_id}", 777)
+        result = await main.recover_requirements_order(self.app, -100123, 42, order_id)
+        self.assertIn("No replay", result)
+        self.assertEqual(self.app.bot.created_topics, [])
 
     async def test_buyer_receipt_and_delivery_are_ignored(self):
         buyer = email(

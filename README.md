@@ -62,6 +62,15 @@ Use a Google Apps Script to forward Fiverr emails to the bot.
   `Delivery date: 2026-11-20`. Incomplete, unsupported, or conflicting deadlines
   are quarantined instead of guessed. A later requirements email can use a stored
   pending deadline only when it contains no new deadline evidence.
+- An in-progress seller requirements notice can arrive before the waiting
+  notice. The bot creates a normal undated task without waiting for the other
+  email. A later waiting notice can add a valid deadline to that same task;
+  it never creates a topic by itself. Conflicting or invalid dates are not used.
+- For a legacy requirements-first failure, the configured owner can run
+  `/task recoverorder <Fiverr order ID>` in the order group **after checking that
+  no matching Telegram topic exists**. It checks the existing order/task/topic
+  records and requires the matching old Gmail failure and waiting notice.
+  It creates at most one normal task, without adding an unconfirmed deadline.
 - A verified seller-start email with an order ID creates one topic and a normal
   usable task even when its deadline is missing, malformed or conflicting.
   The task has a real SQL NULL deadline, displays `Not set`, and supports

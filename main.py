@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus, ParseMode
-from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 import random
 
@@ -1365,10 +1365,13 @@ def save_pending_fiverr_requirement_order(order: FiverrOrder, chat_id: int, gmai
 
 def get_pending_fiverr_requirement_order(order_id: str) -> Optional[sqlite3.Row]:
     with get_db() as conn:
-        return conn.execute(
-            "SELECT * FROM pending_fiverr_requirement_orders WHERE order_id = ?",
-            (order_id,),
-        ).fetchone()
+        return conn.execute("""
+            SELECT * FROM pending_fiverr_requirement_orders WHERE order_id = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM inbound_quarantine WHERE order_id = ?
+                    AND reason IN ('invalid_due_date', 'conflicting_due_dates')
+              )
+        """, (order_id, order_id)).fetchone()
 
 
 def get_topic_thread_id(chat_id: int, name: str) -> Optional[int]:
@@ -2240,8 +2243,18 @@ def classify_fiverr_email(email: InboundEmail, source: str) -> FiverrDecision:
                 "requirements_received_order_started",
                 FiverrOrder(order_id, client_name, due, source, email.message_id, email.received_at),
             )
-        if due_reason != "missing_due_date":
+        # For an undated start, bind the in-progress statement to this
+        # order ID, not merely an ID elsewhere in an email thread.
+        if not re.search(
+            rf"has sent the requirements and your order\s+#?{re.escape(order_id.lower())}\s+is now in progress\b",
+            normalized,
+        ):
             return FiverrDecision("quarantine", due_reason)
+        if due_reason != "missing_due_date":
+            return FiverrDecision(
+                "quarantine", due_reason,
+                FiverrOrder(order_id, client_name, None, source, email.message_id, email.received_at),
+            )
         return FiverrDecision(
             "create_after_requirements",
             "requirements_received_missing_due",
@@ -2424,31 +2437,31 @@ async def process_inbound_email(application: Application, email: InboundEmail, s
         logging.info("Ignored %s inbound email: %s", source, decision.reason)
         return
     if decision.action == "defer" and decision.order:
-        save_pending_fiverr_requirement_order(decision.order, chat_id_int, email.gmail_thread_id)
-        logging.info("Deferred %s Fiverr order %s until requirements arrive", source, decision.order.order_id)
+        order = decision.order
+        save_pending_fiverr_requirement_order(order, chat_id_int, email.gmail_thread_id)
+        # A waiting notice cannot start an order. It can only enrich a task
+        # already created by an authenticated seller-start notification.
+        with get_db() as conn:
+            linked = conn.execute(
+                "SELECT task_id FROM fiverr_orders WHERE order_id = ? AND chat_id = ?",
+                (order.order_id, chat_id_int),
+            ).fetchone()
+        if linked and linked["task_id"]:
+            task = get_task(linked["task_id"], chat_id_int)
+            if task and task.deadline_utc is None:
+                await publish_undated_task_controls(application, task)
+                await apply_fiverr_task_deadline(application, task, order.due, order.order_id)
+        else:
+            logging.info("Deferred %s Fiverr order %s until requirements arrive", source, order.order_id)
         return
     if decision.action == "create_after_requirements" and decision.order:
-        pending = get_pending_fiverr_requirement_order(decision.order.order_id)
-        if pending:
-            decision.order = FiverrOrder(
-                order_id=decision.order.order_id,
-                client_name=pending["client_name"] or decision.order.client_name,
-                due=datetime.fromisoformat(pending["due_utc"]).astimezone(TZ),
-                source=source,
-                message_id=decision.order.message_id,
-                received_at=decision.order.received_at,
-            )
-            decision = FiverrDecision("create", "requirements_received_order_started", decision.order)
-        else:
-            await quarantine_inbound_email(application, chat_id_int,
-                source=source,
-                message_id=email.message_id,
-                order_id=decision.order.order_id,
-                reason="missing_due_date",
-                subject=email.subject,
-            )
-            logging.warning("Quarantined %s inbound email: missing due date for requirements-received order", source)
-            return
+        order = decision.order
+        pending = get_pending_fiverr_requirement_order(order.order_id)
+        if pending and pending["chat_id"] == chat_id_int:
+            order.client_name = pending["client_name"] or order.client_name
+            order.due = datetime.fromisoformat(pending["due_utc"]).astimezone(TZ)
+        # No matching waiting notice yet: make a normal undated task. Its
+        # idempotent controls and order reservation also cover replays.
     if decision.action == "quarantine" or not decision.order:
         await quarantine_inbound_email(application, chat_id_int,
             source=source,
@@ -2460,21 +2473,61 @@ async def process_inbound_email(application: Application, email: InboundEmail, s
         logging.warning("Quarantined %s inbound email: %s", source, decision.reason)
         return
 
+    await create_or_update_fiverr_task(application, email, source, chat_id_int, int(owner_id),
+                                       owner_username, decision)
+
+
+async def apply_fiverr_task_deadline(application, task: Task, due: Optional[datetime],
+                                     waiting_order_id: Optional[str] = None) -> None:
+    if due is None or task.deadline_utc is not None:
+        return
+    deadline = (due - timedelta(days=1)).astimezone(ZoneInfo("UTC"))
+    with get_db() as conn:
+        # An ambiguous or conflicting start notice cannot borrow a date from
+        # an older waiting notice, regardless of arrival order.
+        changed = conn.execute("""
+            UPDATE tasks SET deadline_utc = ?
+            WHERE id = ? AND chat_id = ? AND deadline_utc IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM inbound_quarantine WHERE order_id = ?
+                    AND reason IN ('invalid_due_date', 'conflicting_due_dates')
+              )
+        """, (deadline.isoformat(), task.id, task.chat_id, waiting_order_id)).rowcount
+    if changed:
+        logging.info("Added verified Fiverr deadline to task %s", task.id)
+        refreshed = get_task(task.id, task.chat_id)
+        if refreshed and refreshed.status != "done":
+            cancel_task_jobs(application, task.id)
+            await schedule_task_jobs(application, refreshed)
+        if refreshed:
+            key = f"undated_task:{task.chat_id}:{task.id}:panel"
+            with get_db() as conn:
+                panel = conn.execute(
+                    "SELECT message_id FROM scheduled_sends WHERE key = ? AND state = 'sent'", (key,)
+                ).fetchone()
+            if panel and panel["message_id"]:
+                try:
+                    await application.bot.edit_message_text(
+                        chat_id=task.chat_id, message_id=panel["message_id"],
+                        text=task_control_panel_text(refreshed),
+                        reply_markup=task_control_keyboard(refreshed, task.chat_id),
+                    )
+                except TelegramError as exc:
+                    logging.warning("Fiverr deadline stored; task %s panel refresh failed: %s",
+                                    task.id, type(exc).__name__)
+
+
+async def create_or_update_fiverr_task(application, email: InboundEmail, source: str,
+                                       chat_id_int: int, owner_id: int, owner_username: str,
+                                       decision: FiverrDecision) -> None:
     order = decision.order
     row, inserted = reserve_fiverr_order(order, chat_id_int)
     if row and row["task_id"]:
         task = get_task(row["task_id"], chat_id_int)
         if task and task.deadline_utc is None:
             await publish_undated_task_controls(application, task)
-            if order.due is not None:
-                deadline = (order.due - timedelta(days=1)).astimezone(ZoneInfo("UTC"))
-                with get_db() as conn:
-                    changed = conn.execute("UPDATE tasks SET deadline_utc = ? WHERE id = ? AND chat_id = ? AND deadline_utc IS NULL",
-                                           (deadline.isoformat(), task.id, chat_id_int)).rowcount
-                task = get_task(task.id, chat_id_int)
-                if changed and task.status != "done":
-                    cancel_task_jobs(application, task.id)
-                    await schedule_task_jobs(application, task)
+            pending_order_id = order.order_id if decision.action == "create_after_requirements" else None
+            await apply_fiverr_task_deadline(application, task, order.due, pending_order_id)
         logging.info("Duplicate Fiverr order %s ignored; task already exists", order.order_id)
         return
     pending_topic = (
@@ -2520,6 +2573,13 @@ async def process_inbound_email(application: Application, email: InboundEmail, s
     if task:
         if task.deadline_utc is None:
             await publish_undated_task_controls(application, task)
+            if decision.action == "create_after_requirements":
+                # A waiting notice can arrive while Telegram is creating the
+                # topic, before there is a task for the waiting handler to find.
+                pending = get_pending_fiverr_requirement_order(order.order_id)
+                if pending and pending["chat_id"] == chat_id_int:
+                    due = datetime.fromisoformat(pending["due_utc"]).astimezone(TZ)
+                    await apply_fiverr_task_deadline(application, task, due, order.order_id)
             return
         await schedule_task_jobs(application, task)
         await application.bot.send_message(
@@ -2874,6 +2934,7 @@ async def cmd_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/task setemoji complete|applause <emoji_id|off>\n"
             "/task setreporttime HH:MM\n"
             "/task sendissues\n"
+            "/task recoverorder <Fiverr order ID>\n"
             "/task sendresolve <key> delivered <message_id>\n"
             "/task sendresolve <key> notdelivered\n"
             "/order or /order <id>\n"
@@ -3088,6 +3149,22 @@ async def cmd_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "🟡 Assigned | 🔵 In Progress | 🟣 Submitted\n"
             "🟠 Revision | 🟢 Sent to Client | ✅ Done | 🔴 Blocked"
         )
+        return
+
+    if sub.partition(" ")[0] == "recoverorder":
+        chat_id = update.effective_chat.id
+        owner_id = get_setting("owner_user_id")
+        if (not owner_id or not update.effective_user or str(update.effective_user.id) != owner_id
+                or str(chat_id) != get_setting("general_chat_id")):
+            await update.message.reply_text("Only the configured owner can recover an order in the order group.")
+            return
+        parts = sub.split()
+        if len(parts) != 2 or not re.fullmatch(r"FO[A-Z0-9]{8,}", parts[1].upper()):
+            await update.message.reply_text("Usage: /task recoverorder <Fiverr order ID>")
+            return
+        order_id = parts[1].upper()
+        result = await recover_requirements_order(context.application, chat_id, int(owner_id), order_id)
+        await update.message.reply_text(result)
         return
 
     if sub.startswith("sendissues"):
@@ -3811,6 +3888,57 @@ async def handle_order_assign_callback(update: Update, context: ContextTypes.DEF
     await edit_task_control_message(query, refreshed, chat_id)
     await query.message.reply_text(f"✅ Assigned to {assignee}.", message_thread_id=task.thread_id)
     await send_assignee_prompt_to_chat(context.bot, chat_id, task.thread_id, refreshed)
+
+
+async def recover_requirements_order(app: Application, chat_id: int, owner_id: int, order_id: str) -> str:
+    """Recover only a known legacy requirements-first failure, explicitly and undated."""
+    with get_db() as conn:
+        existing = conn.execute("SELECT * FROM fiverr_orders WHERE order_id = ?", (order_id,)).fetchone()
+        if existing:
+            if existing["task_id"] and existing["chat_id"] == chat_id:
+                task = get_task(existing["task_id"], chat_id)
+                if task:
+                    return f"Order #{order_id} already has task #{task.id}. No new topic was created."
+            return "An order record already exists. Check the Telegram topic before recovering manually."
+        task = conn.execute(
+            "SELECT 1 FROM tasks WHERE chat_id = ? AND instr(upper(title), ?) > 0", (chat_id, order_id)
+        ).fetchone()
+        topic = conn.execute(
+            "SELECT 1 FROM topics WHERE chat_id = ? AND instr(upper(name), ?) > 0", (chat_id, order_id)
+        ).fetchone()
+        unsafe = conn.execute("""
+            SELECT 1 FROM inbound_quarantine WHERE order_id = ?
+              AND reason IN ('topic_create_failed', 'uncertain_create_retry')
+        """, (order_id,)).fetchone()
+        prior = conn.execute("""
+            SELECT message_id, subject FROM inbound_quarantine
+            WHERE order_id = ? AND source = 'Gmail' AND reason = 'missing_due_date'
+              AND lower(trim(subject)) IN (
+                  'requirements are in. now it''s time to share a timeline.', 'the requirements are in!'
+              )
+            ORDER BY id DESC LIMIT 1
+        """, (order_id,)).fetchone()
+    if task or topic or unsafe:
+        return "Found an existing or uncertain topic record. No replay attempted."
+    pending = get_pending_fiverr_requirement_order(order_id)
+    if not prior or not prior["message_id"] or not pending or pending["chat_id"] != chat_id:
+        return "No matching requirements-first failure was found. No topic was created."
+    order = FiverrOrder(order_id, pending["client_name"], None, "Gmail", prior["message_id"])
+    email = InboundEmail(prior["subject"], "", message_id=prior["message_id"])
+    # An operator who has checked Telegram explicitly requests an undated
+    # recovery; do not turn a date-only email into a claimed cutoff time.
+    await create_or_update_fiverr_task(app, email, "Gmail", chat_id, owner_id,
+                                       get_setting("owner_username") or "@owner",
+                                       FiverrDecision("create_topic_pending_due", "owner_recovery", order))
+    with get_db() as conn:
+        linked = conn.execute(
+            "SELECT task_id, topic_thread_id FROM fiverr_orders WHERE order_id = ? AND chat_id = ?",
+            (order_id, chat_id),
+        ).fetchone()
+    if not linked or not linked["task_id"]:
+        return "Could not verify a task. Check Telegram and the bot logs before retrying."
+    logging.info("Owner recovered Fiverr order %s topic=%s task=%s", order_id, linked["topic_thread_id"], linked["task_id"])
+    return f"Order #{order_id} is linked to task #{linked['task_id']}. No deadline was added."
 
 
 async def recover_recent_deadline_quarantines(app: Application, now: Optional[datetime] = None) -> None:
